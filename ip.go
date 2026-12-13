@@ -7,7 +7,7 @@ import (
 	"net/netip"
 	"slices"
 
-	"github.com/quic-go/connect-ip-go/qlog"
+	"github.com/Diniboy1123/connect-ip-go/qlog"
 
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"

@@ -35,7 +35,7 @@ type Request struct {
 // NewRequest creates a CONNECT-IP request.
 func NewRequest(ctx context.Context, proxyTemplate *uritemplate.Template) (*Request, error) {
 	// connect-ip-go currently does not support IP flow forwarding,
-	// see https://github.com/quic-go/connect-ip-go/issues/31.
+	// see https://github.com/Diniboy1123/connect-ip-go/issues/31.
 	if len(proxyTemplate.Varnames()) > 0 {
 		return nil, errors.New("connect-ip: IP flow forwarding not supported")
 	}

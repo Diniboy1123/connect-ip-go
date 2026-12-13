@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quic-go/connect-ip-go/qlog"
+	"github.com/Diniboy1123/connect-ip-go/qlog"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/qlogwriter"
 	"github.com/quic-go/quic-go/quicvarint"
