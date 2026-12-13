@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/connect-ip-go/qlog"
@@ -78,8 +79,10 @@ type streamWrite struct {
 
 // Conn is a connection that proxies IP packets over HTTP/3.
 type Conn struct {
-	str         http3Stream
-	closeConn   func() error
+	str       http3Stream
+	closeConn func() error
+	// allowAny disables the source / destination checks on incoming and outgoing packets.
+	allowAny    atomic.Bool
 	writeNotify chan struct{}
 	writeDone   chan error
 
@@ -595,6 +598,10 @@ func (c *Conn) removeQlogProducer() {
 	}
 }
 
+// SetAllowAnyRoute disables the source and destination address checks
+// for packets sent and received on this connection.
+func (c *Conn) SetAllowAnyRoute(allow bool) { c.allowAny.Store(allow) }
+
 func (c *Conn) ReadPacket(b []byte) (n int, err error) {
 	if c.qlogger != nil && c.addQlogProducer() {
 		defer c.removeQlogProducer()
@@ -678,7 +685,7 @@ func (c *Conn) handleIncomingProxiedPacket(data []byte) error {
 	// The destination IP address is valid if it
 	// 1. is within one of the ranges assigned to us, or
 	// 2. is within one of the ranges that we advertised to the peer.
-	if reason, ok := checkDestination(dst, ipProto, assignedAddresses, localRoutes); !ok {
+	if reason, ok := checkDestination(dst, ipProto, assignedAddresses, localRoutes); !ok && !c.allowAny.Load() {
 		// TODO: send ICMP
 		c.recordDroppedPacket(qlog.EndpointPeer, qlogPacket, reason, nil)
 		return fmt.Errorf("connect-ip: datagram destination address / protocol not allowed: %s (protocol: %d)", dst, ipProto)
@@ -756,6 +763,7 @@ func (c *Conn) composeDatagram(b []byte) ([]byte, qlog.Packet, error) {
 	peerAddresses := c.peerAddresses
 	peerRoutes := c.peerRoutes
 	c.mu.Unlock()
+	allowAny := c.allowAny.Load()
 
 	// The source IP address is valid if
 	// 1. the peer didn't assign any addresses to us, or
@@ -786,14 +794,14 @@ func (c *Conn) composeDatagram(b []byte) ([]byte, qlog.Packet, error) {
 				invokingSrc, invokingDst, invokingProto,
 			)
 		}
-	} else if !isAllowedSource(src, assignedAddresses, localRoutes) {
+	} else if !isAllowedSource(src, assignedAddresses, localRoutes) && !allowAny {
 		c.recordDroppedPacket(qlog.EndpointApplication, qlogPacket, qlog.PacketDropSourceAddressNotAllowed, nil)
 		return nil, qlog.Packet{}, fmt.Errorf("connect-ip: source address not allowed: %s", src)
 	}
 	// The destination IP address is valid if it
 	// 1. is within one of the ranges that we assigned to the peer, or
 	// 2. is within one of the ranges that the peer advertised to us.
-	if reason, ok := checkDestination(dst, ipProto, peerAddresses, peerRoutes); !ok {
+	if reason, ok := checkDestination(dst, ipProto, peerAddresses, peerRoutes); !ok && !allowAny {
 		c.recordDroppedPacket(qlog.EndpointApplication, qlogPacket, reason, nil)
 		return nil, qlog.Packet{}, fmt.Errorf("connect-ip: destination address / protocol not allowed: %s (protocol: %d)", dst, ipProto)
 	}
