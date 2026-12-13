@@ -47,7 +47,7 @@ func (c *ClientConn) dial(req *Request, closeConn func() error) (*Conn, *http.Re
 	}
 
 	settings := c.clientConn.Settings()
-	if !settings.EnableExtendedConnect {
+	if !settings.EnableExtendedConnect && !req.ignoreExtendedConnect {
 		return nil, nil, errors.New("connect-ip: server didn't enable Extended CONNECT")
 	}
 	if !settings.EnableDatagrams {

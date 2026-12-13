@@ -28,7 +28,8 @@ func init() {
 // Request is a CONNECT-IP request created by NewRequest.
 // The zero value is not valid.
 type Request struct {
-	req *http.Request
+	req                   *http.Request
+	ignoreExtendedConnect bool
 }
 
 // NewRequest creates a CONNECT-IP request.
@@ -54,6 +55,10 @@ func (r *Request) Header() http.Header { return r.req.Header }
 
 // SetProtocol overrides the :protocol pseudo-header sent with the request (default: "connect-ip").
 func (r *Request) SetProtocol(protocol string) { r.req.Proto = protocol }
+
+// SetIgnoreExtendedConnect makes the client skip the check that the server
+// advertised SETTINGS_ENABLE_CONNECT_PROTOCOL before sending the request.
+func (r *Request) SetIgnoreExtendedConnect(ignore bool) { r.ignoreExtendedConnect = ignore }
 
 func (r *Request) httpRequest() *http.Request { return r.req }
 
