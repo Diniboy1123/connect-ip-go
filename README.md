@@ -1,3 +1,8 @@
+> **Fork notice:** quick and dirty fork of [quic-go/connect-ip-go](https://github.com/quic-go/connect-ip-go) with support for Cloudflare's non [RFC 9484](https://datatracker.ietf.org/doc/html/rfc9484) compliant implementation, namely:
+> a custom `:protocol` (`Request.SetProtocol`), skipping the Extended CONNECT settings check (`Request.SetIgnoreExtendedConnect`),
+> disabling route checks (`Conn.SetAllowAnyRoute`), CONNECT-IP over HTTP/2 (`DialH2`) and zero-copy packet APIs (`ReadPacketZeroCopy`, `WritePacketBuffer`).
+> Unless you have very specific needs, you should probably use the original. There is no guarantee for API stability or feature parity with it.
+
 # Proxying IP over HTTP 
 
 [![PkgGoDev](https://pkg.go.dev/badge/github.com/quic-go/connect-ip-go)](https://pkg.go.dev/github.com/quic-go/connect-ip-go)
