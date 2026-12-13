@@ -52,6 +52,9 @@ func NewRequest(ctx context.Context, proxyTemplate *uritemplate.Template) (*Requ
 // Callers may add custom headers before dialing.
 func (r *Request) Header() http.Header { return r.req.Header }
 
+// SetProtocol overrides the :protocol pseudo-header sent with the request (default: "connect-ip").
+func (r *Request) SetProtocol(protocol string) { r.req.Proto = protocol }
+
 func (r *Request) httpRequest() *http.Request { return r.req }
 
 // ProxyRequest is the parsed CONNECT-IP request returned from ParseProxyRequest.

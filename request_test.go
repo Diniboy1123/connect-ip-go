@@ -111,3 +111,11 @@ func TestProxyRequestParsing(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, err.(*ProxyRequestParseError).HTTPStatus)
 	})
 }
+
+func TestRequestSetProtocol(t *testing.T) {
+	req, err := NewRequest(t.Context(), uritemplate.MustNew("https://example.org/.well-known/masque/ip/"))
+	require.NoError(t, err)
+	require.Equal(t, "connect-ip", req.httpRequest().Proto)
+	req.SetProtocol("cf-connect-ip")
+	require.Equal(t, "cf-connect-ip", req.httpRequest().Proto)
+}
