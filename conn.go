@@ -618,23 +618,36 @@ func (c *Conn) removeQlogProducer() {
 	}
 }
 
+func (c *Conn) ReadPacket(b []byte) (n int, err error) {
+	packet, err := c.ReadPacketZeroCopy()
+	if err != nil {
+		return 0, err
+	}
+	return copy(b, packet), nil
+}
+
 // SetAllowAnyRoute disables the source and destination address checks
 // for packets sent and received on this connection.
+// This is needed for peers that don't advertise routes or assign addresses
+// the way RFC 9484 expects.
 func (c *Conn) SetAllowAnyRoute(allow bool) { c.allowAny.Store(allow) }
 
-func (c *Conn) ReadPacket(b []byte) (n int, err error) {
+// ReadPacketZeroCopy reads and validates an IP packet, returning a slice backed
+// by the transport's receive buffer. The caller must finish using the returned
+// packet before calling ReadPacketZeroCopy again.
+func (c *Conn) ReadPacketZeroCopy() ([]byte, error) {
 	if c.qlogger != nil && c.addQlogProducer() {
 		defer c.removeQlogProducer()
 	}
 start:
 	data, err := c.str.ReceiveDatagram(c.ctx)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	contextID, n, err := quicvarint.Parse(data)
 	if err != nil {
 		// TODO: close connection
-		return 0, fmt.Errorf("connect-ip: malformed datagram: %w", err)
+		return nil, fmt.Errorf("connect-ip: malformed datagram: %w", err)
 	}
 	if contextID != 0 {
 		// Drop this datagram. We currently only support proxying of IP payloads.
@@ -644,7 +657,7 @@ start:
 		log.Printf("dropping proxied packet: %s", err)
 		goto start
 	}
-	return copy(b, data[n:]), nil
+	return data[n:], nil
 }
 
 func (c *Conn) handleIncomingProxiedPacket(data []byte) error {
@@ -737,6 +750,40 @@ func (c *Conn) WritePacket(b []byte) (icmp []byte, err error) {
 		log.Printf("dropping proxied packet (%d bytes) that can't be proxied: %s", len(b), err)
 		return nil, nil
 	}
+	return c.sendComposedDatagram(data, b, qlogPacket)
+}
+
+// WritePacketBuffer writes an IP packet from buf[packetOffset:packetOffset+packetLen].
+// If packetOffset leaves enough room for the DATAGRAM context ID, the packet is
+// sent in place without allocating or copying the packet payload.
+func (c *Conn) WritePacketBuffer(buf []byte, packetOffset, packetLen int) (icmp []byte, err error) {
+	if packetOffset < 0 || packetLen < 0 || packetOffset+packetLen > len(buf) {
+		return nil, errors.New("connect-ip: invalid packet bounds")
+	}
+	if packetOffset < len(contextIDZero) {
+		return c.WritePacket(buf[packetOffset : packetOffset+packetLen])
+	}
+	if c.qlogger != nil && c.addQlogProducer() {
+		defer c.removeQlogProducer()
+	}
+	select {
+	case <-c.ctx.Done():
+		return nil, context.Cause(c.ctx)
+	default:
+	}
+
+	packet := buf[packetOffset : packetOffset+packetLen]
+	qlogPacket, err := c.validateOutgoingPacket(packet)
+	if err != nil {
+		log.Printf("dropping proxied packet (%d bytes) that can't be proxied: %s", len(packet), err)
+		return nil, nil
+	}
+	copy(buf[packetOffset-len(contextIDZero):packetOffset], contextIDZero)
+	data := buf[packetOffset-len(contextIDZero) : packetOffset+packetLen]
+	return c.sendComposedDatagram(data, packet, qlogPacket)
+}
+
+func (c *Conn) sendComposedDatagram(data, b []byte, qlogPacket qlog.Packet) (icmp []byte, err error) {
 	if err := c.str.SendDatagram(data); err != nil {
 		if _, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok {
 			resp := newICMPTooLargePacket(b, minMTU)
@@ -762,6 +809,19 @@ func (c *Conn) WritePacket(b []byte) (icmp []byte, err error) {
 }
 
 func (c *Conn) composeDatagram(b []byte) ([]byte, qlog.Packet, error) {
+	qlogPacket, err := c.validateOutgoingPacket(b)
+	if err != nil {
+		return nil, qlog.Packet{}, err
+	}
+	data := make([]byte, 0, len(contextIDZero)+len(b))
+	data = append(data, contextIDZero...)
+	data = append(data, b...)
+	return data, qlogPacket, nil
+}
+
+// validateOutgoingPacket checks the packet against the negotiated addresses and routes,
+// and decrements its TTL / Hop Limit (updating the IPv4 checksum) in place.
+func (c *Conn) validateOutgoingPacket(b []byte) (qlog.Packet, error) {
 	src, dst, ipProto, err := parseIPHeader(b)
 	if err != nil {
 		c.recordDroppedPacket(
@@ -770,7 +830,7 @@ func (c *Conn) composeDatagram(b []byte) ([]byte, qlog.Packet, error) {
 			qlog.PacketDropInvalid,
 			nil,
 		)
-		return nil, qlog.Packet{}, err
+		return qlog.Packet{}, err
 	}
 	var qlogPacket qlog.Packet
 	if c.qlogger != nil {
@@ -799,31 +859,31 @@ func (c *Conn) composeDatagram(b []byte) ([]byte, qlog.Packet, error) {
 		invokingSrc, invokingDst, invokingProto, err := parseTruncatedIPHeader(invoking)
 		if err != nil {
 			c.recordDroppedPacket(qlog.EndpointApplication, qlogPacket, qlog.PacketDropInvalid, nil)
-			return nil, qlog.Packet{}, errors.New("connect-ip: malformed ICMP error message")
+			return qlog.Packet{}, errors.New("connect-ip: malformed ICMP error message")
 		}
 		// ICMP errors are always sent to the source address of the packet that caused the error.
 		if invokingSrc != dst {
 			c.recordDroppedPacket(qlog.EndpointApplication, qlogPacket, qlog.PacketDropDestinationAddressNotAllowed, nil)
-			return nil, qlog.Packet{}, fmt.Errorf("connect-ip: ICMP error sent to %s for a packet from %s", dst, invokingSrc)
+			return qlog.Packet{}, fmt.Errorf("connect-ip: ICMP error sent to %s for a packet from %s", dst, invokingSrc)
 		}
 		if !isAllowedSource(invokingSrc, peerAddresses, nil) ||
 			!isAllowedDestination(invokingDst, invokingProto, assignedAddresses, localRoutes) {
 			c.recordDroppedPacket(qlog.EndpointApplication, qlogPacket, qlog.PacketDropDestinationAddressNotAllowed, nil)
-			return nil, qlog.Packet{}, fmt.Errorf(
+			return qlog.Packet{}, fmt.Errorf(
 				"connect-ip: ICMP error for a packet that couldn't have been received through the tunnel: %s -> %s (protocol: %d)",
 				invokingSrc, invokingDst, invokingProto,
 			)
 		}
 	} else if !isAllowedSource(src, assignedAddresses, localRoutes) && !allowAny {
 		c.recordDroppedPacket(qlog.EndpointApplication, qlogPacket, qlog.PacketDropSourceAddressNotAllowed, nil)
-		return nil, qlog.Packet{}, fmt.Errorf("connect-ip: source address not allowed: %s", src)
+		return qlog.Packet{}, fmt.Errorf("connect-ip: source address not allowed: %s", src)
 	}
 	// The destination IP address is valid if it
 	// 1. is within one of the ranges that we assigned to the peer, or
 	// 2. is within one of the ranges that the peer advertised to us.
 	if reason, ok := checkDestination(dst, ipProto, peerAddresses, peerRoutes); !ok && !allowAny {
 		c.recordDroppedPacket(qlog.EndpointApplication, qlogPacket, reason, nil)
-		return nil, qlog.Packet{}, fmt.Errorf("connect-ip: destination address / protocol not allowed: %s (protocol: %d)", dst, ipProto)
+		return qlog.Packet{}, fmt.Errorf("connect-ip: destination address / protocol not allowed: %s (protocol: %d)", dst, ipProto)
 	}
 
 	switch ipVersion(b) {
@@ -831,7 +891,7 @@ func (c *Conn) composeDatagram(b []byte) ([]byte, qlog.Packet, error) {
 		ttl := b[8]
 		if ttl <= 1 {
 			c.recordDroppedPacket(qlog.EndpointApplication, qlogPacket, qlog.PacketDropHopLimitExceeded, nil)
-			return nil, qlog.Packet{}, fmt.Errorf("connect-ip: datagram TTL too small: %d", ttl)
+			return qlog.Packet{}, fmt.Errorf("connect-ip: datagram TTL too small: %d", ttl)
 		}
 		b[8]-- // decrement TTL
 		// recalculate the checksum
@@ -841,14 +901,11 @@ func (c *Conn) composeDatagram(b []byte) ([]byte, qlog.Packet, error) {
 		hopLimit := b[7]
 		if hopLimit <= 1 {
 			c.recordDroppedPacket(qlog.EndpointApplication, qlogPacket, qlog.PacketDropHopLimitExceeded, nil)
-			return nil, qlog.Packet{}, fmt.Errorf("connect-ip: datagram Hop Limit too small: %d", hopLimit)
+			return qlog.Packet{}, fmt.Errorf("connect-ip: datagram Hop Limit too small: %d", hopLimit)
 		}
 		b[7]-- // Decrement Hop Limit
 	}
-	data := make([]byte, 0, len(contextIDZero)+len(b))
-	data = append(data, contextIDZero...)
-	data = append(data, b...)
-	return data, qlogPacket, nil
+	return qlogPacket, nil
 }
 
 func (c *Conn) Close() error {
