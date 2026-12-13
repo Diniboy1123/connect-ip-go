@@ -81,6 +81,8 @@ type streamWrite struct {
 type Conn struct {
 	str       http3Stream
 	closeConn func() error
+	// datagramOnly is set for transports that can't carry control capsules (HTTP/2).
+	datagramOnly bool
 	// allowAny disables the source / destination checks on incoming and outgoing packets.
 	allowAny    atomic.Bool
 	writeNotify chan struct{}
@@ -109,6 +111,16 @@ type Conn struct {
 }
 
 func newProxiedConn(str http3Stream, closeConn func() error) *Conn {
+	return newConn(str, closeConn, false)
+}
+
+// newDatagramOnlyConn creates a Conn for a transport that only carries
+// DATAGRAMs, and neither sends nor receives control capsules.
+func newDatagramOnlyConn(str http3Stream, closeConn func() error) *Conn {
+	return newConn(str, closeConn, true)
+}
+
+func newConn(str http3Stream, closeConn func() error, datagramOnly bool) *Conn {
 	var qlogger qlogwriter.Recorder
 	if qlogTrace := str.QlogTrace(); qlogTrace != nil {
 		qlogger = qlogTrace.AddProducer()
@@ -127,9 +139,14 @@ func newProxiedConn(str http3Stream, closeConn func() error) *Conn {
 		pref64Updates:           make(chan []netip.Prefix, 1),
 		ctx:                     ctx,
 		ctxCancel:               ctxCancel,
+		datagramOnly:            datagramOnly,
 	}
 	if qlogger != nil {
 		c.qloggerProducers = 1
+	}
+	if datagramOnly {
+		close(c.writeDone)
+		return c
 	}
 	go func() {
 		err := c.readFromStream()
@@ -382,6 +399,9 @@ func (c *Conn) ReceivePREF64Configuration(ctx context.Context) ([]netip.Prefix, 
 }
 
 func (c *Conn) sendCapsule(capsule capsule) error {
+	if c.datagramOnly {
+		return errors.New("connect-ip: control capsules are not supported by this transport")
+	}
 	c.mu.Lock()
 	if err := context.Cause(c.ctx); err != nil {
 		c.mu.Unlock()
@@ -835,7 +855,11 @@ func (c *Conn) Close() error {
 	c.mu.Lock()
 	if c.ctx.Err() == nil {
 		c.ctxCancel(&CloseError{Remote: false})
-		_ = c.queueWrite(streamWrite{Fin: true})
+		if c.datagramOnly {
+			_ = c.str.Close()
+		} else {
+			_ = c.queueWrite(streamWrite{Fin: true})
+		}
 	}
 	closeConn := c.closeConn
 	c.closeConn = nil
